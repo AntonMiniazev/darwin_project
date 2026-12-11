@@ -20,7 +20,7 @@ curie_health() {
 }
 
 preflight() {
-  local command docker_root docker_version running listeners
+  local command docker_root docker_version container listeners
   local -a acme_accounts
   for command in docker nginx certbot curl python3 ss systemctl; do
     command -v "$command" >/dev/null || fail "Required host command unavailable ($command)."
@@ -44,11 +44,13 @@ preflight() {
     fail 'Docker needs at least 5 GiB of free space to deploy Darwin.'
   awk '/^MemAvailable:/ {print "Available memory KiB:", $2; exit ($2 < 524288)}' /proc/meminfo ||
     fail 'Darwin needs at least 512 MiB of available memory to deploy.'
-  running=$(docker ps --filter 'label=com.docker.compose.project=darwin' \
-    --filter 'label=com.docker.compose.service=couchdb' --format '{{.Ports}}')
-  listeners=$(ss -Hln 'sport = :5984' | awk '{print $5}' | sort -u)
-  if [[ -n "$running" && "$running" != '127.0.0.1:5984->5984/tcp' ]] ||
-    [[ -n "$listeners" && ( "$listeners" != '127.0.0.1:5984' || -z "$running" ) ]]; then
+  container=$(docker ps --filter 'label=com.docker.compose.project=darwin' \
+    --filter 'label=com.docker.compose.service=couchdb' --format '{{.ID}}')
+  if [[ -n "$container" && "$(docker port "$container" 5984/tcp)" != '127.0.0.1:5984' ]]; then
+    fail 'Darwin has an unexpected CouchDB port binding.'
+  fi
+  listeners=$(ss -Hltn 'sport = :5984' | awk '{print $(NF - 1)}' | sort -u)
+  if [[ -n "$listeners" && ( "$listeners" != '127.0.0.1:5984' || -z "$container" ) ]]; then
     fail 'Host port 5984 is occupied or Darwin has an unexpected port binding.'
   fi
   [[ ! -L "$site" ]] || fail 'Darwin Nginx path is already a symlink.'
