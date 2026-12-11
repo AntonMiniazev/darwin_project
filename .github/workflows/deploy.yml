@@ -1,0 +1,130 @@
+name: Deploy Darwin
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Production operation
+        type: choice
+        default: preflight
+        options: [preflight, deploy, rollback]
+
+permissions: {}
+
+concurrency:
+  group: darwin-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (vars.DARWIN_DEPLOY_ENABLED == 'true' ||
+       (github.event_name == 'workflow_dispatch' && inputs.operation != 'deploy'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OPERATION: ${{ inputs.operation || 'deploy' }}
+      DARWIN_HOST: ${{ vars.DARWIN_DEPLOY_HOST }}
+      DARWIN_DOMAIN: obsidian.ampere-data.work
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify public read-only prerequisites
+        if: env.OPERATION == 'deploy'
+        run: |
+          python3 - <<'PY'
+          import os
+          import socket
+
+          domain = os.environ["DARWIN_DOMAIN"]
+          host = os.environ["DARWIN_HOST"]
+          addresses = {result[4][0] for result in socket.getaddrinfo(domain, 443)}
+          if addresses != {host}:
+              raise SystemExit(f"{domain} must resolve directly to the configured server IPv4 address.")
+
+          try:
+              connection = socket.create_connection((host, 5984), timeout=5)
+          except (ConnectionRefusedError, TimeoutError):
+              print("Public TCP port 5984 is unreachable.")
+          else:
+              connection.close()
+              raise SystemExit("Public TCP port 5984 accepted a connection.")
+          PY
+          curl -fsS --max-time 15 https://ampere-data.work/api/health |
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("status") != "Healthy")'
+      - name: Configure pinned SSH
+        env:
+          DARWIN_SSH_KEY: ${{ secrets.DARWIN_DEPLOY_SSH_KEY }}
+          DARWIN_KNOWN_HOSTS: ${{ vars.DARWIN_SSH_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          : "${DARWIN_SSH_KEY:?Set the production environment SSH key}"
+          : "${DARWIN_KNOWN_HOSTS:?Set the verified server host key}"
+          : "${DARWIN_HOST:?Set the production SSH host}"
+          printf '%s\n' "$DARWIN_SSH_KEY" | tr -d '\r' > "$RUNNER_TEMP/darwin_key"
+          printf '%s\n' "$DARWIN_KNOWN_HOSTS" > "$RUNNER_TEMP/darwin_known_hosts"
+          ssh-keygen -F "$DARWIN_HOST" -f "$RUNNER_TEMP/darwin_known_hosts" >/dev/null
+      - name: Run host preflight or rollback
+        if: env.OPERATION != 'deploy'
+        run: |
+          bash scripts/manifest.sh |
+            ssh -T -i "$RUNNER_TEMP/darwin_key" -o IdentitiesOnly=yes -o BatchMode=yes \
+              -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$RUNNER_TEMP/darwin_known_hosts" -o GlobalKnownHostsFile=/dev/null \
+              "darwin-deploy@$DARWIN_HOST" "$OPERATION"
+      - name: Authenticate to Azure
+        if: env.OPERATION != 'rollback'
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Verify Key Vault permissions
+        if: env.OPERATION == 'preflight'
+        run: |
+          for name in darwin-couchdb-username darwin-couchdb-password; do
+            az keyvault secret show --vault-name az-ampere-kv --name "$name" --output none
+          done
+      - name: Deploy and verify public HTTPS
+        if: env.OPERATION == 'deploy'
+        run: |
+          COUCHDB_USER=$(az keyvault secret show --vault-name az-ampere-kv \
+            --name darwin-couchdb-username --query value -o tsv)
+          COUCHDB_PASSWORD=$(az keyvault secret show --vault-name az-ampere-kv \
+            --name darwin-couchdb-password --query value -o tsv)
+          [[ "$COUCHDB_USER" =~ ^[a-z][a-z0-9_-]{0,63}$ && "$COUCHDB_PASSWORD" =~ ^[A-Za-z0-9_-]{32,128}$ ]]
+          printf '::add-mask::%s\n' "$COUCHDB_USER" "$COUCHDB_PASSWORD"
+          export COUCHDB_USER COUCHDB_PASSWORD
+          {
+            bash scripts/manifest.sh
+            printf '%s\n' "$COUCHDB_USER" "$COUCHDB_PASSWORD"
+          } | ssh -T -i "$RUNNER_TEMP/darwin_key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/darwin_known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            "darwin-deploy@$DARWIN_HOST" deploy
+          bash scripts/verify.sh "https://$DARWIN_DOMAIN"
+          python3 - <<'PY'
+          import os
+          import socket
+
+          try:
+              connection = socket.create_connection((os.environ["DARWIN_HOST"], 5984), timeout=5)
+          except (ConnectionRefusedError, TimeoutError):
+              print("Public TCP port 5984 remains unreachable.")
+          else:
+              connection.close()
+              raise SystemExit("Public TCP port 5984 accepted a connection.")
+          PY
+          curl -fsS --max-time 15 https://ampere-data.work/api/health |
+            python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("status") != "Healthy")'
+      - name: Remove runner SSH identity
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/darwin_key" "$RUNNER_TEMP/darwin_known_hosts"

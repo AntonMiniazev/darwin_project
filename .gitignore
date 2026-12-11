@@ -1,0 +1,15 @@
+.local/
+.vscode/
+AGENTS.md
+.env
+.env.*
+*.key
+*.pem
+id_*
+*.backup
+*.tar
+*.tar.*
+*.age
+vault/
+backups/
+couchdb-data/

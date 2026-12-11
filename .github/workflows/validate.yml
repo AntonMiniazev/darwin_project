@@ -1,0 +1,37 @@
+name: Validate Darwin
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      COUCHDB_USER: darwin_ci
+      COUCHDB_PASSWORD: disposable_CI_password_000000000000
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Validate configuration
+        run: |
+          for script in scripts/*.sh; do bash -n "$script"; done
+          docker compose config --quiet
+          bash scripts/manifest.sh
+      - name: Check setup and restart
+        run: |
+          docker compose up -d --wait --wait-timeout 120
+          bash scripts/init.sh
+          bash scripts/init.sh
+          bash scripts/verify.sh http://127.0.0.1:5984
+          docker compose up -d --force-recreate --wait --wait-timeout 120
+          bash scripts/verify.sh http://127.0.0.1:5984
+      - name: Tear down disposable test
+        if: always()
+        run: docker compose down
