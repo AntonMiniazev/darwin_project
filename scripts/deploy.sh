@@ -157,7 +157,9 @@ fi
 probe=$(mktemp "$webroot/.well-known/acme-challenge/darwin-check-XXXXXXXX")
 printf '%s\n' 'darwin-acme-ready' > "$probe"
 chmod 0644 "$probe"
-[[ "$(curl -fsS --max-time 10 --resolve "$domain:80:127.0.0.1" \
+# A successful reload command can return before the new workers serve the site.
+[[ "$(curl -fsS --max-time 5 --retry 8 --retry-all-errors --retry-delay 1 \
+  --retry-max-time 12 --resolve "$domain:80:127.0.0.1" \
   "http://$domain/.well-known/acme-challenge/${probe##*/}")" == darwin-acme-ready ]] ||
   fail 'The Darwin ACME path is unavailable through Nginx.'
 
@@ -166,6 +168,7 @@ certbot certonly --webroot --webroot-path "$webroot" --cert-name "$domain" \
   --keep-until-expiring --deploy-hook 'nginx -t && systemctl reload nginx'
 publish_site "$root/nginx/http.conf" "$root/nginx/https.conf"
 
-"$root/scripts/verify.sh" "https://$domain" --resolve "$domain:443:127.0.0.1"
+"$root/scripts/verify.sh" "https://$domain" --resolve "$domain:443:127.0.0.1" \
+  --retry 8 --retry-all-errors --retry-delay 1 --retry-max-time 12
 curie_health
 printf 'Darwin is ready through Curie Nginx.\n'
